@@ -11,6 +11,30 @@ use crate::traits::{ConversationStore, InputSender, SpawnContext};
 use rap_client::http::HttpClient;
 use rap_client::notifier::RapNotifier;
 
+/// Normalize a model-supplied `child_of` argument into an ancestry path.
+///
+/// The tool declares `child_of` as an array, but models occasionally drop the
+/// wrapper and send the bare ID string; that shape is wrapped into a
+/// one-element path rather than discarded, because silent coercion rendered
+/// every such mistake as a misleading "empty ancestry" mismatch. Non-string
+/// array entries and other shapes are rejected verbatim, never guessed at.
+fn parse_child_of(raw: Option<&serde_json::Value>) -> Result<Vec<ThreadId>, String> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::String(s)) => Ok(vec![ThreadId::from(s.as_str())]),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| match item.as_str() {
+                Some(s) => Ok(ThreadId::from(s)),
+                None => Err(format!("child_of entries must be strings, got {item}")),
+            })
+            .collect(),
+        Some(other) => Err(format!(
+            "child_of must be an array of thread ID strings, got {other}"
+        )),
+    }
+}
+
 /// Tool that spawns a new child thread and returns its ID.
 pub struct SpawnThreadTool<C: ConversationStore> {
     pub conversation_store: C,
@@ -70,10 +94,21 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
         context: &ToolContext<M>,
     ) -> Option<ToolResult> {
         // Validate child_of matches the actual thread stack
-        let child_of: Vec<ThreadId> = args
-            .get("child_of")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let child_of = match parse_child_of(args.get("child_of")) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                return Some(ToolResult {
+                    id: id.as_str().to_owned(),
+                    call_id: call_id.map(|c| c.as_str().to_owned()),
+                    content: vec![ToolResultContent::Text(Text {
+                        text: format!(
+                            "Error: malformed child_of argument: {reason}. You are in thread {}. Do NOT spawn threads — focus on your assigned task.",
+                            context.group_id
+                        ),
+                    })],
+                });
+            }
+        };
 
         if child_of != context.thread_stack {
             return Some(ToolResult {
@@ -173,8 +208,8 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
 
         let child_instructions = if fresh_context {
             format!(
-                "You are now INSIDE a newly created thread with a FRESH context. Your thread ID is {}. You do NOT inherit any conversation history from your parent thread: the instructions above are your ONLY context, so do not assume any other background. Follow the instructions exactly. Use report_to_parent to send results to the parent, and call close_thread with your thread ID when you are done.",
-                new_thread_id
+                "You are now INSIDE a newly created thread with a FRESH context. Your thread ID is {}. You do NOT inherit any conversation history from your parent thread, so do not assume any other background. Your task is to exactly follow these instructions: {}\n. Start by repeating to yourself the instructions, then begin. Use report_to_parent to send results to the parent, and call close_thread with your thread ID when you are done.",
+                new_thread_id, instructions
             )
         } else {
             format!(
@@ -667,5 +702,62 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M>
             .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rap_protocol::ThreadId;
+
+    use super::parse_child_of;
+
+    /// A models' occasional mistake — dropping the array wrapper and sending
+    /// the bare ID string — normalizes into a one-element path so validation
+    /// compares real identities. Pre-fix, silent coercion turned every
+    /// scalar-shaped argument into `[]` and blamed identity confusion.
+    #[test]
+    fn bare_string_child_of_normalizes_to_a_one_element_path() {
+        let parsed = parse_child_of(Some(&serde_json::json!("root")))
+            .expect("a bare ID string must normalize");
+        assert_eq!(parsed, vec![ThreadId::from("root")]);
+    }
+
+    /// The canonical shape parses positionally: the anti-confusion guard
+    /// compares chains element by element, so order must survive unchanged.
+    #[test]
+    fn canonical_array_form_parses_positionally() {
+        let parsed =
+            parse_child_of(Some(&serde_json::json!(["r", "a"]))).expect("an array must parse");
+        assert_eq!(parsed, vec![ThreadId::from("r"), ThreadId::from("a")]);
+    }
+
+    /// Absence and an explicit null both mean "declared no ancestry": an
+    /// empty chain, which the caller-side comparison then rejects honestly.
+    #[test]
+    fn missing_or_null_child_of_is_an_empty_chain() {
+        assert!(parse_child_of(None).expect("absence parses").is_empty());
+        assert!(
+            parse_child_of(Some(&serde_json::Value::Null))
+                .expect("null parses")
+                .is_empty()
+        );
+    }
+
+    /// Bad entries and bad top-level shapes are rejected verbatim, never
+    /// silently coerced into an empty chain that blames identity confusion.
+    #[test]
+    fn malformed_child_of_is_rejected_verbatim() {
+        let bad_entry =
+            parse_child_of(Some(&serde_json::json!(["ok", 7]))).expect_err("numeric entry fails");
+        assert!(
+            bad_entry.contains("7"),
+            "the error must echo the offending entry verbatim: {bad_entry}"
+        );
+        let bad_shape = parse_child_of(Some(&serde_json::json!({ "r": "a" })))
+            .expect_err("an object shape fails");
+        assert!(
+            bad_shape.contains("array"),
+            "the error must name the required shape: {bad_shape}"
+        );
     }
 }

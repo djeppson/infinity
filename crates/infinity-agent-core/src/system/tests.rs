@@ -1577,6 +1577,167 @@ async fn fresh_context_spawn_has_no_parent_history() {
         .await;
 }
 
+/// Delivery-shape regression: the boot directive itself must carry the
+/// instruction payload verbatim, in both spawn modes. Pre-fix, only the
+/// inherited-mode arm embedded the instructions; the fresh arm pointed at
+/// "the instructions above" — an empty reference — so live fresh children
+/// reported seeing no instructions.
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_context_child_boot_message_carries_its_instructions_verbatim() {
+    const SENTINEL: &str = "WIRE-SENTINEL-7f3a21c9";
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut _rx, mut ctrl, _conv) = start_system(vec![], None);
+
+            running
+                .send_user_text(ThreadId::from_ref("root"), "spawn a helper")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call(
+                "tc-spawn-fresh",
+                "spawn_thread",
+                serde_json::json!({
+                    "instructions": SENTINEL,
+                    "child_of": ["root"],
+                    "fresh_context": true,
+                }),
+            );
+            ctrl.finish();
+
+            // Parent loops back after the sync spawn.
+            let _parent_followup = ctrl.next_request().await;
+            ctrl.send_text("ok, spawned");
+            ctrl.finish();
+
+            // The child's first model request: exactly one tool result — its
+            // boot directive — and the directive itself embeds the payload.
+            let child_req = ctrl.next_request().await;
+            let texts = tool_result_texts(&child_req);
+            assert_eq!(
+                texts.len(),
+                1,
+                "the child's opening view must hold exactly one tool result, its boot directive: {texts:?}"
+            );
+            assert!(
+                texts[0].contains(SENTINEL),
+                "the boot directive must embed the instructions verbatim: {}",
+                texts[0]
+            );
+            assert!(
+                texts[0].starts_with("You are now INSIDE"),
+                "the boot directive must open with the spawn preamble: {}",
+                texts[0]
+            );
+            ctrl.send_text("understood, starting");
+            ctrl.finish();
+        })
+        .await;
+}
+
+/// Twin guard for the inheriting path: the boot directive likewise embeds the
+/// payload verbatim, so neither mode can regress silently.
+#[tokio::test(flavor = "current_thread")]
+async fn inherited_context_child_boot_message_carries_its_instructions_verbatim() {
+    const SENTINEL: &str = "WIRE-SENTINEL-7f3a21c9";
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut _rx, mut ctrl, _conv) = start_system(vec![], None);
+
+            running
+                .send_user_text(ThreadId::from_ref("root"), "spawn a helper")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call(
+                "tc-spawn-inherit",
+                "spawn_thread",
+                serde_json::json!({
+                    "instructions": SENTINEL,
+                    "child_of": ["root"],
+                }),
+            );
+            ctrl.finish();
+
+            let _parent_followup = ctrl.next_request().await;
+            ctrl.send_text("ok, spawned");
+            ctrl.finish();
+
+            let child_req = ctrl.next_request().await;
+            let texts = tool_result_texts(&child_req);
+            assert_eq!(
+                texts.len(),
+                1,
+                "the child's opening view must hold exactly one tool result, its boot directive: {texts:?}"
+            );
+            assert!(
+                texts[0].contains(SENTINEL),
+                "the boot directive must embed the instructions verbatim: {}",
+                texts[0]
+            );
+            assert!(
+                texts[0].starts_with("You are now INSIDE"),
+                "the boot directive must open with the spawn preamble: {}",
+                texts[0]
+            );
+            ctrl.send_text("understood, starting");
+            ctrl.finish();
+        })
+        .await;
+}
+
+/// Argument-shape regression: a model that sends `child_of` as the bare ID
+/// string instead of the required array must still validate — the tool
+/// normalizes the scalar into a one-element path. Pre-fix, silent coercion
+/// turned the mistake into `[]` and the call died as a spurious identity
+/// mismatch ("child_of [] does not match the actual thread stack").
+#[tokio::test(flavor = "current_thread")]
+async fn scalar_child_of_argument_normalizes_instead_of_failing_validation() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut _rx, mut ctrl, _conv) = start_system(vec![], None);
+
+            running
+                .send_user_text(ThreadId::from_ref("root"), "spawn a helper")
+                .await;
+            let _req = ctrl.next_request().await;
+            // The transcript failure mode verbatim: bare string, no wrapper.
+            ctrl.send_tool_call(
+                "tc-spawn-scalar",
+                "spawn_thread",
+                serde_json::json!({
+                    "instructions": "inspect the alpha directory",
+                    "child_of": "root",
+                }),
+            );
+            ctrl.finish();
+
+            // Parent loops back after the sync spawn.
+            let _parent_followup = ctrl.next_request().await;
+            ctrl.send_text("ok, spawned");
+            ctrl.finish();
+
+            // The child's first model request: exactly one tool result — its
+            // boot directive — proving validation passed on the scalar shape.
+            let child_req = ctrl.next_request().await;
+            let texts = tool_result_texts(&child_req);
+            assert_eq!(
+                texts.len(),
+                1,
+                "the child's opening view must hold exactly one tool result, its boot directive: {texts:?}"
+            );
+            assert!(
+                texts[0].starts_with("You are now INSIDE"),
+                "a scalar child_of must not derail validation: {}",
+                texts[0]
+            );
+            ctrl.send_text("understood, starting");
+            ctrl.finish();
+        })
+        .await;
+}
+
 /// An inheriting grandchild sees its fresh parent's context, but nothing
 /// from before the fresh-context boundary: t1 → fresh t2 → inheriting t3.
 #[tokio::test(flavor = "current_thread")]
