@@ -943,35 +943,17 @@ async fn compaction_does_not_retrigger_after_applied() {
         .await;
 }
 
-/// Reasoning generated while a compaction is in flight — after the
-/// compaction thread was spawned, before its summary is applied — lands past
-/// the cutoff, so it survives compaction, but it was produced under the old
-/// prefix: once the compaction is applied, it must not be sent to the model
-/// again (the provider would reject its signature).
+/// A tool result arriving while a compaction child is summarizing parks
+/// behind it instead of running a parent round on the uncompacted view.
+/// Once the child closes, the parked result is processed against the
+/// compacted history (summary first, then the parked tail).
 #[tokio::test(flavor = "current_thread")]
-async fn reasoning_from_while_compaction_was_in_flight_is_not_replayed() {
+async fn tool_result_parks_behind_compaction_until_applied() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (running, mut rx, mut ctrl, _conv) =
                 start_system(vec![Box::new(AsyncTool)], Some(small_context_entry()));
-            let signatures = |req: &infinity_provider_protocol::CompletionRequest| -> Vec<String> {
-                req.chat_history
-                    .iter()
-                    .flat_map(|m| match m {
-                        infinity_provider_protocol::message::Message::Assistant { content } => {
-                            content.clone()
-                        }
-                        _ => vec![],
-                    })
-                    .filter_map(|c| match c {
-                        infinity_provider_protocol::message::AssistantContent::Reasoning(r) => {
-                            r.first_signature().map(str::to_owned)
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            };
 
             // 1. High usage with a pending async call triggers compaction;
             //    the compaction thread is spawned at a cutoff before tc-1.
@@ -982,38 +964,29 @@ async fn reasoning_from_while_compaction_was_in_flight_is_not_replayed() {
             ctrl.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
             ctrl.finish_with_usage(high_usage());
 
-            // 2. While the compaction thread runs (its first round ends
-            //    without closing), the parent processes tc-1's result and
-            //    reasons under the still-uncompacted view.
+            // 2. The tool result arrives while the child summarizes. The
+            //    only model request may be the child's: the parent parks.
             running
                 .send(
                     tool_result_input("t1", "tc-1", "tool execution result").0,
                     "res-1",
                 )
                 .await;
-            let mut compaction_child = None;
-            let mut parent_round_done = false;
-            while compaction_child.is_none() || !parent_round_done {
-                let req = ctrl.next_request().await;
-                if is_compaction_req(&req) {
-                    compaction_child = Some(find_compaction_child_id(&req));
-                    ctrl.send_text("still summarizing");
-                    ctrl.finish();
-                } else {
-                    ctrl.send_chunk(StreamChunk::Reasoning(
-                        infinity_provider_protocol::message::Reasoning::new_with_signature(
-                            "thinking while compaction is in flight",
-                            Some("sig-in-flight".to_owned()),
-                        ),
-                    ));
-                    ctrl.send_tool_call("tc-2", "async_tool", serde_json::json!({}));
-                    ctrl.finish();
-                    parent_round_done = true;
-                }
+            let creq = ctrl.next_request().await;
+            assert!(is_compaction_req(&creq));
+            let child_id = find_compaction_child_id(&creq);
+            ctrl.send_text("still summarizing");
+            ctrl.finish();
+            for _ in 0..8 {
+                assert!(
+                    ctrl.try_next_request().is_none(),
+                    "parent must not run a round on uncompacted history while compaction is open"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
 
-            // 3. The compaction thread closes; the parent applies it.
-            let child_id = compaction_child.expect("compaction thread spawned");
+            // 3. The compaction thread closes; the parent applies it and
+            //    only then processes the parked tool result.
             running
                 .send_user_text(ThreadId::from_ref(&child_id), "finish up")
                 .await;
@@ -1024,9 +997,32 @@ async fn reasoning_from_while_compaction_was_in_flight_is_not_replayed() {
                     break;
                 }
             }
+            let req = ctrl.next_request().await;
+            let history = serde_json::to_string(&req.chat_history).expect("serialize history");
+            assert!(history.contains("summary of the work so far"), "{history}");
+            assert!(
+                history.contains("tool execution result"),
+                "parked tool result must survive compaction: {history}"
+            );
+            assert!(history.contains("tc-1"), "the tail is kept: {history}");
+            // Order is the contract: the summary heads the history, ahead of
+            // the parked tail, so the model never sees the tail against the
+            // pre-compaction prefix.
+            let summary_at = history
+                .find("summary of the work so far")
+                .expect("summary present");
+            let parked_at = history
+                .find("tool execution result")
+                .expect("parked result present");
+            assert!(
+                summary_at < parked_at,
+                "summary must precede the parked tail: {history}"
+            );
+            ctrl.send_tool_call("tc-2", "async_tool", serde_json::json!({}));
+            ctrl.finish();
 
-            // 4. The next request is headed by the summary and still has the
-            //    tail (tc-2), but not the reasoning bound to the old prefix.
+            // 4. The next round is headed by the summary and still has the
+            //    tc-2 tail.
             running
                 .send(
                     tool_result_input("t1", "tc-2", "second tool result").0,
@@ -1037,11 +1033,6 @@ async fn reasoning_from_while_compaction_was_in_flight_is_not_replayed() {
             let history = serde_json::to_string(&req.chat_history).expect("serialize history");
             assert!(history.contains("summary of the work so far"), "{history}");
             assert!(history.contains("tc-2"), "the tail is kept: {history}");
-            assert!(
-                signatures(&req).is_empty(),
-                "stale reasoning replayed: {:?}",
-                signatures(&req)
-            );
             ctrl.send_text("done");
             ctrl.finish();
         })

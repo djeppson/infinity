@@ -78,11 +78,21 @@ pub enum ThreadLifecycleState {
     Idle,
 }
 
+/// The mutable input state a driver loop owns: queued inputs, the input and
+/// subscription receivers, and whether the subscription channel has closed.
+/// Bundled so batch preparation and parking take one `&mut` instead of four.
+struct DriverInputs<O: ThreadObserver> {
+    pending_batch: Vec<(InputMessage, String)>,
+    rx: mpsc::UnboundedReceiver<(InputMessage, String)>,
+    subscribe_rx: mpsc::UnboundedReceiver<(O::SubscribeRequest, oneshot::Sender<()>)>,
+    subscribe_closed: bool,
+}
+
 pub(crate) async fn drive_thread<C, S, H, O>(
     inner: Rc<SystemInner<C, S, ChannelSender, H>>,
     thread_id: ThreadId,
-    mut rx: mpsc::UnboundedReceiver<(InputMessage, String)>,
-    mut subscribe_rx: mpsc::UnboundedReceiver<(O::SubscribeRequest, oneshot::Sender<()>)>,
+    rx: mpsc::UnboundedReceiver<(InputMessage, String)>,
+    subscribe_rx: mpsc::UnboundedReceiver<(O::SubscribeRequest, oneshot::Sender<()>)>,
     observer: O,
     active_threads: ActiveThreads,
     lifecycle_tx: mpsc::UnboundedSender<ThreadLifecycleEvent>,
@@ -109,7 +119,44 @@ pub(crate) async fn drive_thread<C, S, H, O>(
         lifecycle_tx,
     };
 
-    let thread = match Thread::load(inner, thread_id.clone()).await {
+    // Compaction threads inherit their parent's history, so their first
+    // completion already reports a parent-sized token total. They must be
+    // exempt from the auto-compaction trigger below, or every completion
+    // spawns a nested compaction child (each inheriting the whole ancestor
+    // chain) until the prompt crosses the backend ceiling and the chain
+    // deadlocks unclosed. A compaction child only ever needs uninterrupted
+    // turns to summarize and `close_thread`.
+    let is_compaction = match inner
+        .conversation_store
+        .is_compaction_thread(&thread_id)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(%thread_id, "could not check compaction status: {e}");
+            false
+        }
+    };
+
+    // Drivers are short-lived: the parent idles out as soon as the
+    // compaction spawn is handled, so a latch kept only in driver memory
+    // resets on the next respawn and the still-uncompacted parent
+    // re-triggers, spawning a duplicate compaction child. Re-derive it
+    // from the store: a compaction child that is still open means a
+    // compaction is already in flight for this thread.
+    let mut compaction_triggered = match inner
+        .conversation_store
+        .has_open_compaction_child(&thread_id)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(%thread_id, "could not check for open compaction child: {e}");
+            false
+        }
+    };
+
+    let thread = match Thread::load(inner.clone(), thread_id.clone()).await {
         Ok(t) => t,
         Err(e) => {
             observer.on_event(
@@ -124,13 +171,16 @@ pub(crate) async fn drive_thread<C, S, H, O>(
 
     let mut defer = InMemoryDeferQueue::new();
     // Inputs that queued up while a step was in flight (or were generated
-    // internally, like the auto-compaction trigger).
-    let mut pending_batch: Vec<(InputMessage, String)> = Vec::new();
-    let mut compaction_triggered = false;
-    let mut total_tokens: u64 = 0;
-    // Set when subscribe_rx is closed, so selects stop polling it (a closed
+    // internally, like the auto-compaction trigger). `subscribe_closed` is
+    // set when subscribe_rx is closed, so selects stop polling it (a closed
     // channel is always ready and would otherwise spin).
-    let mut subscribe_closed = false;
+    let mut inputs = DriverInputs {
+        pending_batch: Vec::new(),
+        rx,
+        subscribe_rx,
+        subscribe_closed: false,
+    };
+    let mut total_tokens: u64 = 0;
 
     let mut in_flight: Option<InFlightStep<'_>> = None;
 
@@ -147,11 +197,12 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                         &thread_id,
                         &mut total_tokens,
                         &mut compaction_triggered,
-                        &mut pending_batch,
+                        is_compaction,
+                        &mut inputs.pending_batch,
                     );
                     continue;
                 },
-                first = rx.recv() => {
+                first = inputs.rx.recv() => {
                     let Some(first) = first else {
                         // Input channel closed — the system is shutting down.
                         // Interrupt the in-flight step and wait for it to wind
@@ -165,7 +216,7 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                         return;
                     };
                     let mut batch = vec![first];
-                    while let Ok(item) = rx.try_recv() {
+                    while let Ok(item) = inputs.rx.try_recv() {
                         batch.push(item);
                     }
 
@@ -182,7 +233,8 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                             &thread_id,
                             &mut total_tokens,
                             &mut compaction_triggered,
-                            &mut pending_batch,
+                            is_compaction,
+                            &mut inputs.pending_batch,
                         );
 
                         let (mut user_inputs, non_user_inputs): (Vec<_>, Vec<_>) = batch
@@ -195,27 +247,26 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                         let marker = (InputMessage::interrupt(thread_id.to_owned()), marker_id);
                         user_inputs.insert(0, marker);
 
-                        pending_batch.extend(non_user_inputs);
+                        inputs.pending_batch.extend(non_user_inputs);
                         user_inputs
                     } else {
-                        pending_batch.extend(batch);
+                        inputs.pending_batch.extend(batch);
                         continue;
                     }
                 },
-                req = subscribe_rx.recv(), if !subscribe_closed => {
+                req = inputs.subscribe_rx.recv(), if !inputs.subscribe_closed => {
                     match req {
                         Some((req, ack)) => {
-                            observer.on_subscribe(&thread_id, req, thread.replay_snapshot());
-                            let _ = ack.send(());
+                            deliver_subscription(&observer, &thread, &thread_id, req, ack)
                         }
-                        None => subscribe_closed = true,
+                        None => inputs.subscribe_closed = true,
                     }
                     continue;
                 }
             }
         } else {
-            let mut batch: Vec<(InputMessage, String)> = std::mem::take(&mut pending_batch);
-            while let Ok(item) = rx.try_recv() {
+            let mut batch: Vec<(InputMessage, String)> = std::mem::take(&mut inputs.pending_batch);
+            while let Ok(item) = inputs.rx.try_recv() {
                 batch.push(item);
             }
 
@@ -224,14 +275,7 @@ pub(crate) async fn drive_thread<C, S, H, O>(
             let defer_ready = !defer.is_empty() && thread.pending_active_tool_call().is_none();
 
             if batch.is_empty() && !defer_ready {
-                match check_before_idle(
-                    &mut batch,
-                    &mut rx,
-                    &mut subscribe_rx,
-                    &observer,
-                    &thread,
-                    &thread_id,
-                ) {
+                match check_before_idle(&mut batch, &mut inputs, &observer, &thread, &thread_id) {
                     IdleDecision::Continue => {
                         // Input arrived after the initial drain but before the
                         // synchronous idle check. Keep this driver alive and
@@ -246,7 +290,7 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                         loop {
                             tokio::select! {
                                 biased;
-                                msg = rx.recv() => {
+                                msg = inputs.rx.recv() => {
                                     match msg {
                                         Some(m) => {
                                             batch.push(m);
@@ -255,18 +299,17 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                                         None => return,
                                     }
                                 }
-                                req = subscribe_rx.recv(), if !subscribe_closed => {
+                                req = inputs.subscribe_rx.recv(), if !inputs.subscribe_closed => {
                                     match req {
                                         Some((req, ack)) => {
-                                            observer.on_subscribe(&thread_id, req, thread.replay_snapshot());
-                                            let _ = ack.send(());
+                                            deliver_subscription(&observer, &thread, &thread_id, req, ack)
                                         }
-                                        None => subscribe_closed = true,
+                                        None => inputs.subscribe_closed = true,
                                     }
                                 }
                             }
                         }
-                        while let Ok(item) = rx.try_recv() {
+                        while let Ok(item) = inputs.rx.try_recv() {
                             batch.push(item);
                         }
                     }
@@ -274,6 +317,21 @@ pub(crate) async fn drive_thread<C, S, H, O>(
             }
 
             batch
+        };
+
+        let Some(new_inputs) = prepare_batch(
+            &inner.conversation_store,
+            is_compaction,
+            &thread,
+            &thread_id,
+            new_inputs,
+            &mut inputs,
+            &observer,
+        )
+        .await
+        else {
+            // Input channel closed while parked: system shutting down.
+            return;
         };
 
         // Reset the compaction trigger (and the stale token count) once a
@@ -318,6 +376,68 @@ pub(crate) async fn drive_thread<C, S, H, O>(
     }
 }
 
+/// Order a drained batch against any compaction already in flight for this
+/// thread. A compaction child may still be summarizing while this driver has
+/// fresh input (a respawn after idle exit, or input drained alongside the
+/// spawn trigger). Running a completion on the still-uncompacted history
+/// risks the overflow `recover_from_overflow` then answers by dropping the
+/// user's input. So: compaction reports always go first (the step folds them
+/// in order, and `compact()` rewrites history against the in-memory view), a
+/// spawn trigger runs alone, and any other batch parks until the child's
+/// report arrives. Compaction children themselves never park: they are the
+/// summarizer.
+///
+/// The store check fails open: an `Err` from `has_open_compaction_child`
+/// proceeds with the batch unparked rather than holding input hostage to a
+/// broken store. Returns `None` if the input channel closes while parked
+/// (system shutting down).
+async fn prepare_batch<C, S, H, O>(
+    store: &C,
+    is_compaction: bool,
+    thread: &Thread<C, S, ChannelSender, H>,
+    thread_id: &ThreadId<str>,
+    new_inputs: Vec<(InputMessage, String)>,
+    inputs: &mut DriverInputs<O>,
+    observer: &O,
+) -> Option<Vec<(InputMessage, String)>>
+where
+    C: ConversationStore + 'static,
+    S: StateStore + 'static,
+    H: HttpClient + 'static,
+    O: ThreadObserver,
+{
+    if is_compaction {
+        return Some(new_inputs);
+    }
+    let (reports, rest) = split_compaction_reports(thread, thread_id, new_inputs).await;
+    if !reports.is_empty() {
+        return Some(reports.into_iter().chain(rest).collect());
+    }
+    let (triggers, rest): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|(msg, _)| is_compaction_trigger(msg));
+    if !triggers.is_empty() {
+        // Spawn alone: the child is not open yet, so the park check below
+        // would pass and fold `rest` into the same step, completing on
+        // uncompacted history.
+        if !rest.is_empty() {
+            inputs.pending_batch.extend(rest);
+        }
+        return Some(triggers);
+    }
+    match store.has_open_compaction_child(thread_id).await {
+        Ok(true) => park_until_compaction_report(rest, inputs, observer, thread, thread_id).await,
+        Ok(false) => Some(rest),
+        Err(e) => {
+            tracing::warn!(
+                %thread_id,
+                "could not check for open compaction child: {e}"
+            );
+            Some(rest)
+        }
+    }
+}
+
 enum IdleDecision {
     Continue,
     Exit,
@@ -330,8 +450,7 @@ enum IdleDecision {
 /// driver.
 fn check_before_idle<C, S, H, O>(
     batch: &mut Vec<(InputMessage, String)>,
-    rx: &mut mpsc::UnboundedReceiver<(InputMessage, String)>,
-    subscribe_rx: &mut mpsc::UnboundedReceiver<(O::SubscribeRequest, oneshot::Sender<()>)>,
+    inputs: &mut DriverInputs<O>,
     observer: &O,
     thread: &Thread<C, S, ChannelSender, H>,
     thread_id: &ThreadId<str>,
@@ -342,14 +461,13 @@ where
     H: HttpClient + 'static,
     O: ThreadObserver,
 {
-    while let Ok((request, ack)) = subscribe_rx.try_recv() {
-        observer.on_subscribe(thread_id, request, thread.replay_snapshot());
-        let _ = ack.send(());
+    while let Ok((request, ack)) = inputs.subscribe_rx.try_recv() {
+        deliver_subscription(observer, thread, thread_id, request, ack);
     }
 
-    if let Ok(item) = rx.try_recv() {
+    if let Ok(item) = inputs.rx.try_recv() {
         batch.push(item);
-        while let Ok(item) = rx.try_recv() {
+        while let Ok(item) = inputs.rx.try_recv() {
             batch.push(item);
         }
         IdleDecision::Continue
@@ -363,12 +481,129 @@ where
     }
 }
 
+/// Deliver one subscription request: hand it to the observer with a fresh
+/// replay snapshot, then ack. Every arm that drains `subscribe_rx` goes
+/// through here so the delivery contract lives in exactly one place.
+fn deliver_subscription<C, S, H, O>(
+    observer: &O,
+    thread: &Thread<C, S, ChannelSender, H>,
+    thread_id: &ThreadId<str>,
+    request: O::SubscribeRequest,
+    ack: oneshot::Sender<()>,
+) where
+    C: ConversationStore + 'static,
+    S: StateStore + 'static,
+    H: HttpClient + 'static,
+    O: ThreadObserver,
+{
+    observer.on_subscribe(thread_id, request, thread.replay_snapshot());
+    let _ = ack.send(());
+}
+
+fn is_compaction_trigger(msg: &InputMessage) -> bool {
+    msg.synthetic
+        .as_ref()
+        .is_some_and(SyntheticKind::is_compaction)
+}
+
+/// Split a batch into compaction reports and everything else, preserving
+/// arrival order within each part. A report must be folded into history
+/// before any other input is prepared against it, or a completion would
+/// run on the pre-compaction history.
+async fn split_compaction_reports<C, S, H>(
+    thread: &Thread<C, S, ChannelSender, H>,
+    thread_id: &ThreadId<str>,
+    batch: Vec<(InputMessage, String)>,
+) -> (Vec<(InputMessage, String)>, Vec<(InputMessage, String)>)
+where
+    C: ConversationStore + 'static,
+    S: StateStore + 'static,
+    H: HttpClient + 'static,
+{
+    let mut reports = Vec::new();
+    let mut rest = Vec::new();
+    for item in batch {
+        match thread.is_compaction_report(&item.0).await {
+            Ok(true) => reports.push(item),
+            Ok(false) => rest.push(item),
+            Err(e) => {
+                tracing::warn!(
+                    %thread_id,
+                    "could not check for a compaction report: {e}"
+                );
+                rest.push(item);
+            }
+        }
+    }
+    (reports, rest)
+}
+
+/// Hold a batch behind an open compaction child until its close report
+/// arrives, then return reports first, followed by the held input and any
+/// input that arrived after the report. Returns `None` if the input
+/// channel closes (system shutting down).
+async fn park_until_compaction_report<C, S, H, O>(
+    mut parked: Vec<(InputMessage, String)>,
+    inputs: &mut DriverInputs<O>,
+    observer: &O,
+    thread: &Thread<C, S, ChannelSender, H>,
+    thread_id: &ThreadId<str>,
+) -> Option<Vec<(InputMessage, String)>>
+where
+    C: ConversationStore + 'static,
+    S: StateStore + 'static,
+    H: HttpClient + 'static,
+    O: ThreadObserver,
+{
+    loop {
+        tokio::select! {
+            biased;
+            msg = inputs.rx.recv() => {
+                let (msg, id) = msg?;
+                match thread.is_compaction_report(&msg).await {
+                    Ok(true) => {
+                        let mut reports = vec![(msg, id)];
+                        let mut tail = Vec::new();
+                        while let Ok(item) = inputs.rx.try_recv() {
+                            if matches!(thread.is_compaction_report(&item.0).await, Ok(true)) {
+                                reports.push(item);
+                            } else {
+                                tail.push(item);
+                            }
+                        }
+                        reports.extend(parked);
+                        reports.extend(tail);
+                        return Some(reports);
+                    }
+                    Ok(false) => parked.push((msg, id)),
+                    Err(e) => {
+                        tracing::warn!(
+                            %thread_id,
+                            "could not check for a compaction report while parked: {e}"
+                        );
+                        parked.push((msg, id));
+                    }
+                }
+            }
+            req = inputs.subscribe_rx.recv(), if !inputs.subscribe_closed => {
+                match req {
+                    Some((req, ack)) => {
+                        deliver_subscription(observer, thread, thread_id, req, ack)
+                    }
+                    None => inputs.subscribe_closed = true,
+                }
+            }
+        }
+    }
+}
+
 fn handle_step_result(
     res: Result<StepOutcome, BoxError>,
     observer: &impl ThreadObserver,
     thread_id: &ThreadId<str>,
     total_tokens: &mut u64,
     compaction_triggered: &mut bool,
+    is_compaction: bool,
     pending_batch: &mut Vec<(InputMessage, String)>,
 ) {
     match res {
@@ -382,7 +617,10 @@ fn handle_step_result(
                 *total_tokens = u.total_tokens;
             }
             // Background compaction: trigger when the context is > 75% full.
-            if !*compaction_triggered
+            // Compaction threads are exempt: they inherit the parent's
+            // history, so triggering on them only nests compaction children.
+            if !is_compaction
+                && !*compaction_triggered
                 && context_window > 0
                 && *total_tokens as usize > context_window * 3 / 4
             {
@@ -529,6 +767,229 @@ mod tests {
                         break;
                     }
                 }
+                wait_idle(&mut running).await;
+            })
+            .await;
+    }
+
+    /// A compaction child inherits its parent's history, so its first
+    /// completion already crosses the 75% threshold. It must not re-trigger
+    /// compaction: no nested compaction child may spawn, and the same child
+    /// must be able to take further turns and close.
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_child_does_not_retrigger() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut running, mut rx, mut ctrl, _conv) =
+                    start_system(vec![], Some(small_context_entry()));
+                running
+                    .send_user_text(rap_protocol::ThreadId::from_ref("t1"), "hello")
+                    .await;
+                let _req = ctrl.next_request().await;
+                ctrl.send_text("hi there");
+                ctrl.finish_with_usage(high_usage());
+                collect_until_finished(&mut rx).await;
+
+                let creq = ctrl.next_request().await;
+                assert!(is_compaction_req(&creq));
+                let child_id = find_compaction_child_id(&creq);
+
+                // High-usage text-only turn from the compaction child.
+                ctrl.send_text("draft summary");
+                ctrl.finish_with_usage(high_usage());
+                collect_until_finished(&mut rx).await;
+                wait_idle(&mut running).await;
+                assert!(
+                    ctrl.try_next_request().is_none(),
+                    "compaction child must not spawn a nested compaction child"
+                );
+
+                // Waking the same child gives it another turn to close.
+                running
+                    .send_user_text(
+                        rap_protocol::ThreadId::from_ref(child_id.as_str()),
+                        "finish",
+                    )
+                    .await;
+                let creq2 = ctrl.next_request().await;
+                assert_eq!(
+                    find_compaction_child_id(&creq2),
+                    child_id,
+                    "second request must belong to the original compaction child"
+                );
+                handle_compaction_child(&mut ctrl, &creq2, "summary of everything");
+
+                loop {
+                    if let Evt::E(AgentEvent::CompactionApplied) = next_evt(&mut rx).await {
+                        break;
+                    }
+                }
+                wait_idle(&mut running).await;
+            })
+            .await;
+    }
+
+    /// The parent driver idles out once the compaction spawn is handled.
+    /// When it respawns (next user message) while the compaction child is
+    /// still open, it must not re-trigger compaction and spawn a duplicate
+    /// child: the latch is re-derived from the store on driver start. The
+    /// respawned driver must also park behind the open child instead of
+    /// running a completion on the still-uncompacted history, and the
+    /// parked input must survive to run after the compaction lands.
+    #[tokio::test(flavor = "current_thread")]
+    async fn parent_respawn_does_not_duplicate_compaction_while_child_open() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut running, mut rx, mut ctrl, _conv) =
+                    start_system(vec![], Some(small_context_entry()));
+                running
+                    .send_user_text(rap_protocol::ThreadId::from_ref("t1"), "hello")
+                    .await;
+                let _req = ctrl.next_request().await;
+                ctrl.send_text("hi there");
+                ctrl.finish_with_usage(high_usage());
+                collect_until_finished(&mut rx).await;
+
+                let creq = ctrl.next_request().await;
+                assert!(is_compaction_req(&creq));
+                let child_id = find_compaction_child_id(&creq);
+
+                // The child takes a turn and stays open. Both drivers idle
+                // out, so the parent's next turn runs under a fresh driver.
+                ctrl.send_text("draft summary");
+                ctrl.finish_with_usage(high_usage());
+                collect_until_finished(&mut rx).await;
+                wait_idle(&mut running).await;
+
+                // Respawn the parent while its history is still uncompacted.
+                // The driver must stay resident, parked, and issue no
+                // completion — and no duplicate compaction child.
+                running
+                    .send_user_text(rap_protocol::ThreadId::from_ref("t1"), "more")
+                    .await;
+                let mut parked_seen = false;
+                for _ in 0..20 {
+                    assert!(
+                        ctrl.try_next_request().is_none(),
+                        "parked parent must not complete on uncompacted history"
+                    );
+                    if !running.is_idle() {
+                        parked_seen = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                assert!(
+                    parked_seen,
+                    "parent driver should stay resident, parked behind the open compaction child"
+                );
+                for _ in 0..4 {
+                    assert!(ctrl.try_next_request().is_none());
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+
+                // Waking the original child gives it a turn to close.
+                running
+                    .send_user_text(
+                        rap_protocol::ThreadId::from_ref(child_id.as_str()),
+                        "finish",
+                    )
+                    .await;
+                let creq2 = ctrl.next_request().await;
+                assert_eq!(find_compaction_child_id(&creq2), child_id);
+                handle_compaction_child(&mut ctrl, &creq2, "summary of everything");
+                loop {
+                    if let Evt::E(AgentEvent::CompactionApplied) = next_evt(&mut rx).await {
+                        break;
+                    }
+                }
+
+                // The parked input now runs on the compacted history.
+                let req = ctrl.next_request().await;
+                assert!(!is_compaction_req(&req));
+                let history = format!("{:?}", req.chat_history);
+                assert!(
+                    history.contains("more"),
+                    "parked user input must survive compaction: {history}"
+                );
+                assert!(
+                    history.contains("summary of everything"),
+                    "post-compaction completion must see the summary: {history}"
+                );
+                // The summary heads the history, ahead of the parked input.
+                let summary_at = history
+                    .find("summary of everything")
+                    .expect("summary present");
+                let parked_at = history
+                    .find("text: \"more\"")
+                    .expect("parked input present");
+                assert!(
+                    summary_at < parked_at,
+                    "summary must precede the parked input: {history}"
+                );
+                ctrl.send_text("resumed");
+                ctrl.finish();
+                collect_until_finished(&mut rx).await;
+                wait_idle(&mut running).await;
+            })
+            .await;
+    }
+
+    /// The fail-open policy on `has_open_compaction_child`: when the store
+    /// check errors, the respawned parent completes on its input instead of
+    /// parking behind a compaction child it cannot verify. Pinning this
+    /// keeps a future refactor from silently flipping an `Err` arm to
+    /// fail-safe parking (which could strand input on a broken store).
+    #[tokio::test(flavor = "current_thread")]
+    async fn open_compaction_child_store_error_fails_open() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut running, mut rx, mut ctrl, conv) = start_system_with_store(
+                    FailingHasOpenStore::new(),
+                    vec![],
+                    Some(small_context_entry()),
+                    true,
+                );
+                running
+                    .send_user_text(rap_protocol::ThreadId::from_ref("t1"), "hello")
+                    .await;
+                let _req = ctrl.next_request().await;
+                ctrl.send_text("hi there");
+                ctrl.finish_with_usage(high_usage());
+                collect_until_finished(&mut rx).await;
+
+                let creq = ctrl.next_request().await;
+                assert!(is_compaction_req(&creq));
+
+                // The child takes a turn and stays open; both drivers idle.
+                ctrl.send_text("draft summary");
+                ctrl.finish_with_usage(high_usage());
+                collect_until_finished(&mut rx).await;
+                wait_idle(&mut running).await;
+
+                // Arm the store failure, then respawn the parent: both the
+                // latch seed and the park check now error, and the parent
+                // must still complete rather than park forever.
+                conv.set_fail(true);
+                running
+                    .send_user_text(rap_protocol::ThreadId::from_ref("t1"), "more")
+                    .await;
+                let req =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), ctrl.next_request())
+                        .await
+                        .expect("fail-open: parent must complete, not park on a store error");
+                assert!(!is_compaction_req(&req));
+                let history = format!("{:?}", req.chat_history);
+                assert!(
+                    history.contains("more"),
+                    "input must proceed unparked: {history}"
+                );
+                ctrl.send_text("resumed");
+                ctrl.finish();
+                collect_until_finished(&mut rx).await;
                 wait_idle(&mut running).await;
             })
             .await;

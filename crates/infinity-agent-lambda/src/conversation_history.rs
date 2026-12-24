@@ -558,6 +558,23 @@ impl ConversationStore for DsqlConversationStore {
         Ok(row.map(|(v,)| v).unwrap_or(false))
     }
 
+    async fn has_open_compaction_child(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<bool, DsqlError> {
+        let exists: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS (
+                SELECT 1 FROM thread_hierarchy
+                WHERE parent_thread_id = $1 AND is_compaction AND NOT closed
+            )"#,
+        )
+        .bind(thread_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DsqlError(format!("Failed to check open compaction child: {}", e)))?;
+        Ok(exists)
+    }
+
     async fn mark_thread_as_compaction(&self, thread_id: &ThreadId<str>) -> Result<(), DsqlError> {
         sqlx::query(r#"UPDATE thread_hierarchy SET is_compaction = TRUE WHERE thread_id = $1"#)
             .bind(thread_id.as_str())

@@ -5500,6 +5500,9 @@ mod tests {
         async fn is_compaction_thread(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
             self.inner.is_compaction_thread(t).await
         }
+        async fn has_open_compaction_child(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+            self.inner.has_open_compaction_child(t).await
+        }
         async fn get_thread_spawn_order(
             &self,
             t: &ThreadId<str>,

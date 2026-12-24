@@ -288,6 +288,22 @@ pub trait ConversationStore: Send + Sync + Clone {
 
     async fn is_compaction_thread(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error>;
 
+    /// Whether `thread_id` has a compaction child that has been spawned but
+    /// not yet closed. Drivers are short-lived, so the auto-compaction
+    /// latch cannot live only in driver memory: a driver respawned while a
+    /// compaction child is still open must re-derive the latch from this,
+    /// or it re-triggers and spawns a duplicate compaction child.
+    ///
+    /// Error policy: callers fail open. An `Err` here proceeds as if no
+    /// compaction child were open — holding user input hostage to a broken
+    /// store can strand it indefinitely, while a duplicate compaction child
+    /// self-heals when the first compaction lands. Do not park or block on
+    /// this error without revisiting that trade-off.
+    async fn has_open_compaction_child(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<bool, Self::Error>;
+
     async fn get_thread_spawn_order(
         &self,
         thread_id: &ThreadId<str>,

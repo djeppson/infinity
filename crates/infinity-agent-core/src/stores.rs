@@ -397,6 +397,20 @@ impl ConversationStore for InMemoryConversationStore {
             .unwrap_or(false))
     }
 
+    async fn has_open_compaction_child(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<bool, Self::Error> {
+        let threads = self.threads.lock().expect("bug: mutex poisoned");
+        Ok(threads.values().any(|t| {
+            t.parent_thread_id
+                .as_ref()
+                .is_some_and(|p| p.as_str() == thread_id.as_str())
+                && t.is_compaction
+                && !t.closed
+        }))
+    }
+
     async fn get_thread_spawn_order(
         &self,
         thread_id: &ThreadId<str>,
@@ -781,5 +795,60 @@ mod tests {
             .expect("load history");
         assert_eq!(texts(&history), vec!["root one", "child own"]);
         assert_eq!(ancestor_prefix_len, 1);
+    }
+
+    /// The compaction latch is re-derived from the store on driver respawn,
+    /// so the predicate must track exactly one thing: a compaction child
+    /// that is open. An ordinary child, and a closed compaction child,
+    /// must both read as no compaction in flight.
+    #[tokio::test]
+    async fn has_open_compaction_child_tracks_open_compaction_children() {
+        let store = InMemoryConversationStore::new();
+        store
+            .ensure_root_thread(ThreadId::from_ref("root"))
+            .await
+            .expect("root");
+        let root = ThreadId::from_ref("root");
+        assert!(
+            !store
+                .has_open_compaction_child(root)
+                .await
+                .expect("no children yet")
+        );
+
+        let child = store
+            .spawn_thread(
+                root,
+                ToolCallId::from_ref("tc-1"),
+                false,
+                SpawnContext::Fresh,
+            )
+            .await
+            .expect("spawn child");
+        assert!(
+            !store
+                .has_open_compaction_child(root)
+                .await
+                .expect("ordinary child is not a compaction")
+        );
+
+        store
+            .mark_thread_as_compaction(&child)
+            .await
+            .expect("mark child as compaction");
+        assert!(
+            store
+                .has_open_compaction_child(root)
+                .await
+                .expect("open compaction child")
+        );
+
+        store.close_thread(&child).await.expect("close child");
+        assert!(
+            !store
+                .has_open_compaction_child(root)
+                .await
+                .expect("closed compaction child is done")
+        );
     }
 }

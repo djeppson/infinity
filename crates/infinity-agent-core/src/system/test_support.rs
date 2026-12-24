@@ -1,16 +1,23 @@
 //! Shared fixtures for system unit tests.
 
-use rap_protocol::ThreadId;
-use std::sync::Arc;
+use rap_protocol::{ThreadId, ToolCallId};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use async_trait::async_trait;
 use infinity_provider_protocol::message::UserContent;
 use tokio::sync::mpsc;
 
-use crate::message::{InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind};
-use crate::stores::{InMemoryConversationStore, InMemoryStateStore};
+use crate::message::{
+    InfinityMessage, InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind,
+};
+use crate::stores::{
+    CompactionSummary, InMemoryConversationStore, InMemoryStateStore, InMemoryStoreError,
+};
 use crate::tools::{Tool, ToolContext};
-use crate::traits::InputSender;
+use crate::traits::{ConversationStore, InputSender, SpawnContext};
 use infinity_provider_protocol::ModelEntry;
 use infinity_provider_protocol::mock::{MockModelController, mock_model};
 
@@ -158,7 +165,7 @@ impl Tool<ChannelSender> for AsyncTool {
     async fn execute(
         &self,
         _: serde_json::Value,
-        _: rap_protocol::ToolCallId,
+        _: ToolCallId,
         _: Option<rap_protocol::ProviderCallId>,
         _: &ToolContext<ChannelSender>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -183,7 +190,7 @@ impl Tool<ChannelSender> for FailingTool {
     async fn execute(
         &self,
         _: serde_json::Value,
-        _: rap_protocol::ToolCallId,
+        _: ToolCallId,
         _: Option<rap_protocol::ProviderCallId>,
         _: &ToolContext<ChannelSender>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -215,8 +222,29 @@ pub(crate) fn start_system_with(
     MockModelController,
     InMemoryConversationStore,
 ) {
+    start_system_with_store(
+        InMemoryConversationStore::new(),
+        tools,
+        entry,
+        builtin_tools,
+    )
+}
+
+pub(crate) fn start_system_with_store<C>(
+    conv: C,
+    tools: Vec<Box<dyn Tool<ChannelSender>>>,
+    entry: Option<ModelEntry>,
+    builtin_tools: bool,
+) -> (
+    RunningSystem<mpsc::UnboundedSender<Evt>>,
+    mpsc::UnboundedReceiver<Evt>,
+    MockModelController,
+    C,
+)
+where
+    C: ConversationStore + Clone + 'static,
+{
     let (model, ctrl) = model_source(entry);
-    let conv = InMemoryConversationStore::new();
     let state = InMemoryStateStore::new();
     let mut builder = AgentSystemBuilder::new_local(conv.clone(), state, model).tools(tools);
     if !builtin_tools {
@@ -225,6 +253,128 @@ pub(crate) fn start_system_with(
     let (tx, rx) = mpsc::unbounded_channel();
     let running = builder.start_with_observer(move |_thread_id| TestObserver { tx: tx.clone() });
     (running, rx, ctrl, conv)
+}
+
+/// In-memory store whose `has_open_compaction_child` fails while armed,
+/// delegating everything else. Pins the driver's fail-open policy on that
+/// check: an `Err` must proceed unparked, not hold input hostage.
+#[derive(Clone)]
+pub(crate) struct FailingHasOpenStore {
+    inner: InMemoryConversationStore,
+    fail: Arc<AtomicBool>,
+}
+
+impl FailingHasOpenStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: InMemoryConversationStore::new(),
+            fail: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ConversationStore for FailingHasOpenStore {
+    type Error = InMemoryStoreError;
+
+    async fn ensure_root_thread(&self, t: &ThreadId<str>) -> Result<(), Self::Error> {
+        self.inner.ensure_root_thread(t).await
+    }
+    async fn thread_exists(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+        self.inner.thread_exists(t).await
+    }
+    async fn load_history_up_to(
+        &self,
+        t: &ThreadId<str>,
+        start_from: Option<i64>,
+        up_to: Option<i64>,
+    ) -> Result<Vec<InfinityMessage>, Self::Error> {
+        self.inner.load_history_up_to(t, start_from, up_to).await
+    }
+    async fn append_messages(
+        &self,
+        thread_id: &ThreadId<str>,
+        messages: Vec<(InfinityMessage, Option<String>)>,
+    ) -> Result<(), Self::Error> {
+        self.inner.append_messages(thread_id, messages).await
+    }
+    async fn is_message_processed(&self, t: &ThreadId<str>, id: &str) -> Result<bool, Self::Error> {
+        self.inner.is_message_processed(t, id).await
+    }
+    async fn spawn_thread(
+        &self,
+        parent: &ThreadId<str>,
+        call: &ToolCallId<str>,
+        is_event: bool,
+        context: SpawnContext,
+    ) -> Result<ThreadId, Self::Error> {
+        self.inner
+            .spawn_thread(parent, call, is_event, context)
+            .await
+    }
+    async fn is_thread_closed(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+        self.inner.is_thread_closed(t).await
+    }
+    async fn close_thread(&self, t: &ThreadId<str>) -> Result<(), Self::Error> {
+        self.inner.close_thread(t).await
+    }
+    async fn is_subscription_event_thread(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+        self.inner.is_subscription_event_thread(t).await
+    }
+    async fn is_fresh_context_thread(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+        self.inner.is_fresh_context_thread(t).await
+    }
+    async fn get_thread_parent_info(
+        &self,
+        t: &ThreadId<str>,
+    ) -> Result<Option<(ThreadId, ToolCallId)>, Self::Error> {
+        self.inner.get_thread_parent_info(t).await
+    }
+    async fn get_ancestor_chain(
+        &self,
+        t: &ThreadId<str>,
+    ) -> Result<Vec<(ThreadId, i64)>, Self::Error> {
+        self.inner.get_ancestor_chain(t).await
+    }
+    async fn mark_thread_as_compaction(&self, t: &ThreadId<str>) -> Result<(), Self::Error> {
+        self.inner.mark_thread_as_compaction(t).await
+    }
+    async fn is_compaction_thread(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+        self.inner.is_compaction_thread(t).await
+    }
+    async fn has_open_compaction_child(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(InMemoryStoreError("injected".to_owned()));
+        }
+        self.inner.has_open_compaction_child(t).await
+    }
+    async fn get_thread_spawn_order(&self, t: &ThreadId<str>) -> Result<Option<i64>, Self::Error> {
+        self.inner.get_thread_spawn_order(t).await
+    }
+    async fn save_compaction_summary(
+        &self,
+        t: &ThreadId<str>,
+        summary: &str,
+        up_to_order: i64,
+        system_prompt: Option<&str>,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .save_compaction_summary(t, summary, up_to_order, system_prompt)
+            .await
+    }
+    async fn load_latest_compaction_summary_up_to(
+        &self,
+        t: &ThreadId<str>,
+        up_to_order: Option<i64>,
+    ) -> Result<Option<CompactionSummary>, Self::Error> {
+        self.inner
+            .load_latest_compaction_summary_up_to(t, up_to_order)
+            .await
+    }
 }
 
 pub(crate) async fn next_evt(rx: &mut mpsc::UnboundedReceiver<Evt>) -> Evt {
@@ -354,7 +504,7 @@ impl Tool<ChannelSender> for SubscribeTool {
     async fn execute(
         &self,
         _: serde_json::Value,
-        id: rap_protocol::ToolCallId,
+        id: ToolCallId,
         call_id: Option<rap_protocol::ProviderCallId>,
         ctx: &ToolContext<ChannelSender>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -422,7 +572,7 @@ impl Tool<ChannelSender> for NamedTool {
     async fn execute(
         &self,
         _: serde_json::Value,
-        _: rap_protocol::ToolCallId,
+        _: ToolCallId,
         _: Option<rap_protocol::ProviderCallId>,
         _: &ToolContext<ChannelSender>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

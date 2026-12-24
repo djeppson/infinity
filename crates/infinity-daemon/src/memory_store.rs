@@ -1295,6 +1295,30 @@ impl ConversationStore for PersistentConversationStore {
         Ok(self.core.is_compaction_thread(thread_id).await?)
     }
 
+    async fn has_open_compaction_child(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<bool, MemoryError> {
+        self.ensure_thread_metadata_loaded(thread_id)?;
+        let children = self
+            .extras
+            .lock()
+            .expect("bug: mutex poisoned")
+            .get(thread_id)
+            .map(|e| e.children.clone())
+            .unwrap_or_default();
+        for child in children {
+            self.ensure_thread_metadata_loaded(&child)?;
+            if let Some(info) = self.core.thread_info(&child)
+                && info.is_compaction
+                && !info.closed
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn mark_thread_as_compaction(
         &self,
         thread_id: &ThreadId<str>,
@@ -2623,6 +2647,59 @@ mod tests {
         assert!(
             upgraded.get("processed_message_ids").is_none(),
             "processed ids are no longer stored: {upgraded}"
+        );
+    }
+
+    /// The daemon impl walks the persisted children list and loads each
+    /// child's metadata, so it must agree with the core impl on the latch:
+    /// an ordinary child reads as no compaction, marking it reads as open,
+    /// and closing it reads as done again.
+    #[tokio::test]
+    async fn has_open_compaction_child_tracks_open_compaction_children() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = open_store(dir.path());
+        let root = ThreadId::from_ref("root");
+        store.ensure_root_thread(root).await.expect("root");
+        assert!(
+            !store
+                .has_open_compaction_child(root)
+                .await
+                .expect("no children yet")
+        );
+
+        let child = store
+            .spawn_thread(
+                root,
+                rap_protocol::ToolCallId::from_ref("tc-1"),
+                false,
+                SpawnContext::Fresh,
+            )
+            .await
+            .expect("spawn child");
+        assert!(
+            !store
+                .has_open_compaction_child(root)
+                .await
+                .expect("ordinary child is not a compaction")
+        );
+
+        store
+            .mark_thread_as_compaction(&child)
+            .await
+            .expect("mark child as compaction");
+        assert!(
+            store
+                .has_open_compaction_child(root)
+                .await
+                .expect("open compaction child")
+        );
+
+        store.close_thread(&child).await.expect("close child");
+        assert!(
+            !store
+                .has_open_compaction_child(root)
+                .await
+                .expect("closed compaction child is done")
         );
     }
 }

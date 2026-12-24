@@ -11,6 +11,45 @@ use crate::traits::{ConversationStore, InputSender, SpawnContext};
 use rap_client::http::HttpClient;
 use rap_client::notifier::RapNotifier;
 
+/// Maximum number of threads allowed in one stack (root → … → leaf).
+///
+/// Enforced by `spawn_thread` (via [`may_spawn`]) before any store write:
+/// the cap binds the parent, so a tree never exceeds this depth and
+/// recursive self-delegation dies at a fixed bound instead of growing
+/// without limit. Raise the constant here — the single enforcement point —
+/// to widen it.
+const MAX_THREAD_DEPTH: usize = 8;
+
+/// Whether a thread whose stack is `stack` may spawn another thread. The
+/// child's stack would be one longer, so the cap binds at `MAX_THREAD_DEPTH`
+/// entries: a thread already at the maximum is excluded.
+fn may_spawn(stack: &[ThreadId]) -> bool {
+    stack.len() < MAX_THREAD_DEPTH
+}
+
+/// Normalize the raw `child_of` argument into a thread stack.
+///
+/// Models occasionally drop the array wrapper and send the bare ID string;
+/// that shape normalizes into a one-element path so validation compares real
+/// identities. Absence and an explicit null both mean "declared no ancestry":
+/// an empty chain, which the caller-side comparison then rejects honestly.
+fn parse_child_of(raw: Option<&serde_json::Value>) -> Result<Vec<ThreadId>, String> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::String(s)) => Ok(vec![ThreadId::from(s.as_str())]),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| match item.as_str() {
+                Some(s) => Ok(ThreadId::from(s)),
+                None => Err(format!("child_of entries must be strings, got {item}")),
+            })
+            .collect(),
+        Some(other) => Err(format!(
+            "child_of must be an array of thread ID strings, got {other}"
+        )),
+    }
+}
+
 /// Tool that spawns a new child thread and returns its ID.
 pub struct SpawnThreadTool<C: ConversationStore> {
     pub conversation_store: C,
@@ -69,32 +108,46 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
         call_id: Option<&rap_protocol::ProviderCallId<str>>,
         context: &ToolContext<M>,
     ) -> Option<ToolResult> {
-        // Validate child_of matches the actual thread stack
-        let child_of: Vec<ThreadId> = args
-            .get("child_of")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-
-        if child_of != context.thread_stack {
-            return Some(ToolResult {
-                id: id.as_str().to_owned(),
-                call_id: call_id.map(|c| c.as_str().to_owned()),
-                content: vec![ToolResultContent::Text(Text {
-                    text: format!(
-                        "Error: child_of {:?} does not match the actual thread stack {:?}. You may be confused and think you are in the parent thread, but you are not. You are in thread {}. Do NOT spawn threads — focus on your assigned task.",
-                        child_of, context.thread_stack, context.group_id
-                    ),
-                })],
-            });
-        }
-
-        let error_result = |text: String| {
+        let error_result = |text: String| -> Option<ToolResult> {
             Some(ToolResult {
                 id: id.as_str().to_owned(),
                 call_id: call_id.map(|c| c.as_str().to_owned()),
                 content: vec![ToolResultContent::Text(Text { text })],
             })
         };
+
+        // Depth cap before anything else: it is a property of the caller's
+        // situation rather than of the arguments, and it is terminal — no
+        // corrected argument can lift it, so checking first keeps every
+        // message from inviting a retry that could never succeed.
+        if !may_spawn(&context.thread_stack) {
+            return error_result(format!(
+                "Error: your thread stack is already {} deep, at the maximum of {}. Threads cannot nest deeper: complete your assigned task directly in this thread, and use report_to_parent to send results upward.",
+                context.thread_stack.len(),
+                MAX_THREAD_DEPTH
+            ));
+        }
+
+        // Normalize the declared ancestry, then validate it against the
+        // runtime's own record: a bare-string emission becomes a one-element
+        // path instead of being silently coerced into an empty chain that
+        // mismatches every real thread.
+        let child_of = match parse_child_of(args.get("child_of")) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                return error_result(format!(
+                    "Error: malformed child_of argument: {reason}. It must be a JSON array of thread ID strings naming your stack from the root down to this thread. You are in thread {}; retry with the corrected argument.",
+                    context.group_id
+                ));
+            }
+        };
+
+        if child_of != context.thread_stack {
+            return error_result(format!(
+                "Error: child_of {:?} does not match your actual thread stack {:?}. You are in thread {}. To spawn a child, retry with child_of set to your actual stack: a JSON array of thread ID strings, from the root down to and including this thread.",
+                child_of, context.thread_stack, context.group_id
+            ));
+        }
 
         let fresh_context = args
             .get("fresh_context")
@@ -623,5 +676,193 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M>
             .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use rap_protocol::{ThreadId, ToolCallId};
+
+    use super::{MAX_THREAD_DEPTH, SpawnThreadTool, may_spawn, parse_child_of};
+    use crate::stores::InMemoryConversationStore;
+    use crate::tools::{Tool, ToolContext};
+    use crate::traits::{ConversationStore, InputSender};
+
+    /// No-op input sender: the depth-cap rejections under test return
+    /// before any message is enqueued.
+    #[derive(Clone)]
+    struct StubSender;
+
+    #[async_trait]
+    impl InputSender for StubSender {
+        type Error = std::io::Error;
+
+        async fn send_to_input_queue(
+            &self,
+            _message: crate::message::InputMessage,
+            _dedup_id: &str,
+        ) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+    }
+
+    fn max_depth_context() -> (ToolContext<StubSender>, Vec<String>) {
+        let ids: Vec<String> = (0..MAX_THREAD_DEPTH).map(|i| format!("t{i}")).collect();
+        let context = ToolContext {
+            message_sender: StubSender,
+            group_id: ThreadId::from(ids.last().expect("stack is non-empty").as_str()),
+            callback_url: String::new(),
+            user_id: None,
+            thread_stack: ids.iter().map(|id| ThreadId::from(id.as_str())).collect(),
+            safe_spawn_point: None,
+            system_prompt: String::new(),
+        };
+        (context, ids)
+    }
+
+    fn result_text(result: Option<infinity_provider_protocol::message::ToolResult>) -> String {
+        let result = result.expect("a rejection returns a tool result");
+        match &result.content[..] {
+            [infinity_provider_protocol::message::ToolResultContent::Text(t)] => t.text.clone(),
+            other => panic!("expected a single text result, got {other:?}"),
+        }
+    }
+
+    /// A model's occasional mistake — dropping the array wrapper and sending
+    /// the bare ID string — normalizes into a one-element path so validation
+    /// compares real identities instead of blaming identity confusion.
+    #[test]
+    fn bare_string_child_of_normalizes_to_a_one_element_path() {
+        let parsed = parse_child_of(Some(&serde_json::json!("root")))
+            .expect("a bare ID string must normalize");
+        assert_eq!(parsed, vec![ThreadId::from("root")]);
+    }
+
+    /// The canonical shape parses positionally: the anti-confusion guard
+    /// compares chains element by element, so order must survive unchanged.
+    #[test]
+    fn canonical_array_form_parses_positionally() {
+        let parsed =
+            parse_child_of(Some(&serde_json::json!(["r", "a"]))).expect("an array must parse");
+        assert_eq!(parsed, vec![ThreadId::from("r"), ThreadId::from("a")]);
+    }
+
+    /// Absence and an explicit null both mean "declared no ancestry": an
+    /// empty chain, which the caller-side comparison then rejects honestly.
+    #[test]
+    fn missing_or_null_child_of_is_an_empty_chain() {
+        assert!(parse_child_of(None).expect("absence parses").is_empty());
+        assert!(
+            parse_child_of(Some(&serde_json::Value::Null))
+                .expect("null parses")
+                .is_empty()
+        );
+    }
+
+    /// Bad entries and bad top-level shapes are rejected verbatim, never
+    /// silently coerced into an empty chain that blames identity confusion.
+    #[test]
+    fn malformed_child_of_is_rejected_verbatim() {
+        let bad_entry =
+            parse_child_of(Some(&serde_json::json!(["ok", 7]))).expect_err("numeric entry fails");
+        assert!(
+            bad_entry.contains("7"),
+            "the error must echo the offending entry verbatim: {bad_entry}"
+        );
+        let bad_shape = parse_child_of(Some(&serde_json::json!({ "r": "a" })))
+            .expect_err("an object shape fails");
+        assert!(
+            bad_shape.contains("array"),
+            "the error must name the required shape: {bad_shape}"
+        );
+    }
+
+    /// An empty declared chain can never match a real thread: every live
+    /// thread sits at depth ≥ 1, so the caller-side comparison rejects it.
+    #[test]
+    fn empty_declared_chain_matches_no_real_thread() {
+        let declared = parse_child_of(None).expect("absence parses");
+        let actual: Vec<ThreadId> = vec![ThreadId::from("root")];
+        assert_ne!(declared, actual);
+    }
+
+    /// The depth cap pins its own boundary: one entry short of the maximum
+    /// may still spawn; at the maximum the chain is closed, and no argument
+    /// shape can reopen it — the rejection routes the model back to its
+    /// assigned task instead of blaming it for the platform's limit.
+    #[test]
+    fn depth_cap_binds_at_the_maximum() {
+        let stack = |len: usize| {
+            (0..len)
+                .map(|i| ThreadId::from(format!("t{i}")))
+                .collect::<Vec<_>>()
+        };
+        assert!(may_spawn(&stack(MAX_THREAD_DEPTH - 1)));
+        assert!(!may_spawn(&stack(MAX_THREAD_DEPTH)));
+        assert!(!may_spawn(&stack(MAX_THREAD_DEPTH + 1)));
+    }
+
+    /// The cap is enforced at the entrypoint, not only in the helper: a
+    /// caller already at the maximum is rejected with the terminal message
+    /// and no child is written to the store.
+    #[tokio::test]
+    async fn execute_synchronous_rejects_spawn_at_max_depth() {
+        let store = InMemoryConversationStore::new();
+        let (context, ids) = max_depth_context();
+        store
+            .ensure_root_thread(&ThreadId::from(ids[0].as_str()))
+            .await
+            .expect("root");
+        let tool = SpawnThreadTool {
+            conversation_store: store.clone(),
+        };
+        let args = serde_json::json!({
+            "instructions": "do it",
+            "child_of": ids,
+            "fresh_context": true,
+        });
+        let text = result_text(
+            tool.execute_synchronous(&args, ToolCallId::from_ref("tc-1"), None, &context)
+                .await,
+        );
+        assert!(
+            text.contains(&format!("at the maximum of {MAX_THREAD_DEPTH}")),
+            "cap error names the maximum: {text}"
+        );
+        assert!(
+            text.contains("complete your assigned task directly"),
+            "cap error routes back to the task: {text}"
+        );
+        let (history, _, _) = store
+            .load_history_with_ancestors(&ThreadId::from(ids[0].as_str()))
+            .await
+            .expect("load root history");
+        assert!(history.is_empty(), "no child write reached the store");
+    }
+
+    /// Depth binds before argument validation: an over-depth caller with
+    /// malformed arguments still gets the terminal cap error, never a
+    /// corrected-argument invitation that could never succeed.
+    #[tokio::test]
+    async fn depth_cap_precedes_child_of_validation() {
+        let store = InMemoryConversationStore::new();
+        let (context, _ids) = max_depth_context();
+        let tool = SpawnThreadTool {
+            conversation_store: store,
+        };
+        let args = serde_json::json!({
+            "instructions": "do it",
+            "child_of": 7,
+        });
+        let text = result_text(
+            tool.execute_synchronous(&args, ToolCallId::from_ref("tc-1"), None, &context)
+                .await,
+        );
+        assert!(
+            text.contains(&format!("at the maximum of {MAX_THREAD_DEPTH}")),
+            "cap error wins over malformed arguments: {text}"
+        );
+        assert!(!text.contains("malformed"), "no retry invitation: {text}");
     }
 }
