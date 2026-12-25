@@ -64,6 +64,12 @@ pub async fn run_daemon(
     tracing::info!("daemon listening on {}", sock_path.display());
 
     let pid_path = infinity_protocol::pid_path();
+    // Remove a stale pid file first: File::write cannot truncate a file
+    // owned by another user (e.g. left by a daemon run as jeppson), which
+    // wedged the service in a Permission denied crash loop.
+    if pid_path.exists() {
+        std::fs::remove_file(&pid_path)?;
+    }
     std::fs::write(&pid_path, std::process::id().to_string())?;
 
     let session_manager = launch_session_manager(infinity_protocol::state_dir())
