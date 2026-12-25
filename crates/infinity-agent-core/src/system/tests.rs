@@ -1246,9 +1246,21 @@ async fn second_compaction_during_tool_call_after_prior_compaction() {
                 compaction_child_req.chat_history,
                 {
                     "[].content[].id" => "[id]",
+                    "[].content[].text" => insta::dynamic_redaction(|value, _| {
+                        let s = value.as_str().unwrap_or("");
+                        if s.starts_with("[Thread info]") {
+                            // Child thread IDs are random UUIDs; the wording
+                            // itself is pinned by unit tests.
+                            insta::internals::Content::String("[thread_info]".into())
+                        } else {
+                            value
+                        }
+                    }),
                     "[].content[].content[].text" => insta::dynamic_redaction(|value, _| {
                         let s = value.as_str().unwrap_or("");
-                        if s.contains("compaction thread") {
+                        if s.starts_with("[Thread info]") {
+                            insta::internals::Content::String("[thread_info]".into())
+                        } else if s.contains("compaction thread") {
                             insta::internals::Content::String("[compaction_instructions]".into())
                         } else {
                             value
@@ -1358,9 +1370,21 @@ async fn compaction_inside_child_thread_does_not_panic() {
                 compaction_req.chat_history,
                 {
                     "[].content[].id" => "[id]",
+                    "[].content[].text" => insta::dynamic_redaction(|value, _| {
+                        let s = value.as_str().unwrap_or("");
+                        if s.starts_with("[Thread info]") {
+                            // Child thread IDs are random UUIDs; the wording
+                            // itself is pinned by unit tests.
+                            insta::internals::Content::String("[thread_info]".into())
+                        } else {
+                            value
+                        }
+                    }),
                     "[].content[].content[].text" => insta::dynamic_redaction(|value, _| {
                         let s = value.as_str().unwrap_or("");
-                        if s.contains("compaction thread") {
+                        if s.starts_with("[Thread info]") {
+                            insta::internals::Content::String("[thread_info]".into())
+                        } else if s.contains("compaction thread") {
                             insta::internals::Content::String("[compaction_instructions]".into())
                         } else if s.contains("INSIDE the thread") {
                             insta::internals::Content::String("[spawn_instructions]".into())
@@ -1396,6 +1420,24 @@ async fn compaction_inside_child_thread_does_not_panic() {
                 post_compaction_req.chat_history,
                 {
                     "[].content[].id" => "[id]",
+                    "[].content[].text" => insta::dynamic_redaction(|value, _| {
+                        let s = value.as_str().unwrap_or("");
+                        if s.starts_with("[Thread info]") {
+                            // Child thread IDs are random UUIDs; the wording
+                            // itself is pinned by unit tests.
+                            insta::internals::Content::String("[thread_info]".into())
+                        } else {
+                            value
+                        }
+                    }),
+                    "[].content[].content[].text" => insta::dynamic_redaction(|value, _| {
+                        let s = value.as_str().unwrap_or("");
+                        if s.starts_with("[Thread info]") {
+                            insta::internals::Content::String("[thread_info]".into())
+                        } else {
+                            value
+                        }
+                    })
                 }
             );
 

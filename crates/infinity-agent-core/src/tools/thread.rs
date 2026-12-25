@@ -243,9 +243,11 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             .map(|t| format!("\"{t}\""))
             .collect::<Vec<_>>()
             .join(", ");
+        // Identity and task only: the parent–child reporting protocol is
+        // defined once in the system prompt (`default_prompt.md`).
         let child_instructions = if fresh_context {
             format!(
-                "You are now INSIDE a newly created thread with a FRESH context. Your thread ID is {} and your thread stack is [{}]. You do NOT inherit any conversation history from your parent thread, so do not assume any other background. Your task is to exactly follow these instructions: {}\n. Start by repeating to yourself the instructions, then begin. Use report_to_parent to send results to the parent, and call close_thread with your thread ID when you are done.",
+                "You are now INSIDE a newly created thread with a FRESH context. Your thread ID is {} and your thread stack is [{}]. You do NOT inherit any conversation history from your parent thread, so do not assume any other background. Your task is to exactly follow these instructions: {}\n. Start by repeating to yourself the instructions, then begin.",
                 new_thread_id, child_stack, instructions
             )
         } else {

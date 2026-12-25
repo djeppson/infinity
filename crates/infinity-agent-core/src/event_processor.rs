@@ -836,21 +836,43 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         &self,
         supports_image_input: bool,
     ) -> (Vec<Message>, crate::message::ContextWatermark) {
+        // Child identity is re-stated in the thread-info message only once
+        // this view is compacted: compaction folds the spawn message (the
+        // child's only source of its own ID) into the summary, and reasoning
+        // bound to the pre-compaction prefix is dropped by the watermark
+        // change anyway. The reporting protocol itself lives in the system
+        // prompt, which compaction snapshots. Uncompacted rendering stays
+        // byte-identical to what reasoning was bound to.
+        let compacted_child = matches!(
+            *self.context_watermark.borrow(),
+            crate::message::ContextWatermark::Compacted { .. }
+        )
+        .then(|| self.ancestor_chain.last().cloned())
+        .flatten()
+        .map(|parent| (self.thread_id.clone(), parent));
         let watermark = self.context_watermark.borrow();
         let history = self.history.borrow();
         let rendered = crate::message::render_history(crate::message::retain_bound_reasoning(
             history.iter(),
             &watermark,
         ));
-        let messages = std::iter::once(crate::message::thread_info_message(&self.root_thread_id))
-            .chain(rendered)
-            .map(|mut msg| {
-                if !supports_image_input {
-                    strip_image_tool_results(&mut msg);
-                }
-                msg
-            })
-            .collect();
+        let messages = std::iter::once(crate::message::thread_info_message(
+            &self.root_thread_id,
+            compacted_child.as_ref().map(|(current, parent)| {
+                (
+                    ThreadId::from_ref(current.as_str()),
+                    ThreadId::from_ref(parent.as_str()),
+                )
+            }),
+        ))
+        .chain(rendered)
+        .map(|mut msg| {
+            if !supports_image_input {
+                strip_image_tool_results(&mut msg);
+            }
+            msg
+        })
+        .collect();
         (messages, watermark.clone())
     }
 
@@ -1240,7 +1262,7 @@ where
                             "This tool call was synthetically injected by the harness. You are now INSIDE a compaction thread. You can see the full conversation history inherited from your parent thread, including all ancestor thread context. \
                         Summarize ALL of this content into a concise but comprehensive summary that preserves: all important context, decisions made, \
                         current task progress, relevant code changes and file paths, and any pending work. \
-                        Then call close_thread with your thread ID ({}) and include the summary in report_to_parent.",
+                        Then send the summary to your parent with report_to_parent and call close_thread with your thread ID ({}).",
                             sub_thread_id
                         ),
                     },
@@ -2602,6 +2624,67 @@ mod tests {
             (latest.summary.as_str(), latest.up_to_order),
             ("newer summary", 3)
         );
+    }
+
+    /// Compaction folds a child thread's spawn message (its only source of
+    /// its own thread ID) into the summary. The rendered thread-info message
+    /// must restate identity once the view is compacted, and must stay
+    /// root-only while uncompacted so reasoning bound to the pre-compaction
+    /// prefix is unaffected. The reporting protocol is defined in the
+    /// system prompt, which compaction snapshots, so it is not restated.
+    #[tokio::test]
+    async fn compacted_child_history_restates_identity() {
+        let store = InMemoryConversationStore::new();
+        store
+            .ensure_root_thread(ThreadId::from_ref("parent-1"))
+            .await
+            .expect("root");
+        store.spawn_thread_with_id(
+            ThreadId::from_ref("child-1"),
+            ThreadId::from_ref("parent-1"),
+            &ToolCallId::from("spawn-call"),
+            false,
+            SpawnContext::Fresh,
+        );
+        let hm = HistoryManager::new_with_history(
+            store.clone(),
+            InMemoryStateStore::new(),
+            "child-1".into(),
+        )
+        .await
+        .expect("child history");
+        for (i, text) in ["first", "second"].into_iter().enumerate() {
+            hm.handle_input(
+                InfinityMessage::User {
+                    content: UserContent::text(text),
+                },
+                format!("m{i}"),
+            )
+            .await
+            .expect("handle input");
+        }
+        hm.mark_inputs_model_validated();
+        hm.sync().await.expect("sync");
+
+        let (messages, _) = hm.model_history(true);
+        let head = format!("{:?}", messages[0]);
+        assert!(
+            !head.contains("child-1"),
+            "uncompacted thread info stays root-only: {head}"
+        );
+
+        assert!(
+            hm.compact("summary of child work", 2)
+                .await
+                .expect("compact")
+        );
+
+        let (messages, _) = hm.model_history(true);
+        let head = format!("{:?}", messages[0]);
+        assert!(head.contains("child-1"), "{head}");
+        assert!(head.contains("parent-1"), "{head}");
+        assert!(!head.contains("report_to_parent"), "{head}");
+        assert!(!head.contains("close_thread"), "{head}");
     }
 
     #[tokio::test]

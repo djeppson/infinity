@@ -308,12 +308,38 @@ pub fn retain_bound_reasoning<'a>(
 /// system prompt: every thread in a tree must share one system prompt so the
 /// context (and the reasoning signatures bound to it) inherited by child
 /// threads stays valid. Children learn their own ID from their spawn message.
-pub fn thread_info_message(root_thread_id: &ThreadId<str>) -> Message {
-    Message::user(format!(
-        "[Thread info] The root thread ID of this conversation is `{root_thread_id}`. Unless a \
-         later message tells you that you are inside another thread, you are in the root \
-         thread: your current thread ID is `{root_thread_id}`."
-    ))
+///
+/// After compaction, that spawn message is folded into the summary and may
+/// not survive — the summary prompt does not require preserving identity.
+/// So once a child thread's view is compacted, its own ID and parent are
+/// re-stated here instead: this message is re-rendered on every request, so
+/// identity survives compaction and reload. Uncompacted rendering is
+/// unchanged, keeping the prefix reasoning signatures were bound to.
+///
+/// Only identity is re-injected here. The reporting protocol itself is
+/// defined once, in the system prompt (`default_prompt.md`, see
+/// [`crate::event_processor::configured_system_prompt`]), which compaction
+/// snapshots and reloads — so it survives compaction without being restated.
+/// The spawn message is deliberately *not* pinned verbatim either: by the
+/// time a thread compacts, its instructions may be stale enough to impede
+/// the work.
+pub fn thread_info_message(
+    root_thread_id: &ThreadId<str>,
+    compacted_child: Option<(&ThreadId<str>, &ThreadId<str>)>,
+) -> Message {
+    match compacted_child {
+        Some((current_thread_id, parent_thread_id)) => Message::user(format!(
+            "[Thread info] The root thread ID of this conversation is `{root_thread_id}`. You are \
+             in a child thread: your current thread ID is `{current_thread_id}`, and your parent \
+             thread ID is `{parent_thread_id}`. Your earlier spawn instructions were compacted \
+             into the summary below."
+        )),
+        None => Message::user(format!(
+            "[Thread info] The root thread ID of this conversation is `{root_thread_id}`. Unless a \
+             later message tells you that you are inside another thread, you are in the root \
+             thread: your current thread ID is `{root_thread_id}`."
+        )),
+    }
 }
 
 /// The token the model sees for an [`InfinityMessage::Interrupt`]. Older
@@ -517,6 +543,23 @@ mod tests {
             .into_iter()
             .flat_map(InfinityMessage::into_messages)
             .collect()
+    }
+
+    #[test]
+    fn thread_info_restates_child_identity_when_compacted() {
+        let root = ThreadId::from_ref("root-1");
+        let plain = format!("{:?}", thread_info_message(root, None));
+        assert!(plain.contains("root-1"), "{plain}");
+        assert!(!plain.contains("child thread"), "{plain}");
+
+        let child = ThreadId::from_ref("child-1");
+        let parent = ThreadId::from_ref("parent-1");
+        let compacted = format!("{:?}", thread_info_message(root, Some((child, parent))));
+        assert!(compacted.contains("child-1"), "{compacted}");
+        assert!(compacted.contains("parent-1"), "{compacted}");
+        // The reporting protocol lives in the system prompt, not here.
+        assert!(!compacted.contains("report_to_parent"), "{compacted}");
+        assert!(!compacted.contains("close_thread"), "{compacted}");
     }
 
     #[test]
